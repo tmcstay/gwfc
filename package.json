@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "reconcile:uids": "node scripts/reconcile-original-uids.js"
+    "import:bubble": "node scripts/import-bubble-data.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.3.0",

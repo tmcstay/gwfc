@@ -1,513 +1,307 @@
 # GWFC Platform — Project Brief for Claude Code
+## Version 2.0 — Single source of truth
+
+---
 
 ## What is GWFC?
 
 GWFC is a B2B web platform that connects **water industry product vendors** with **water authorities (WA)** and **customers**. It is a product matching platform, not a direct e-commerce store.
 
-The platform is built with **Next.js 14 (App Router)**, **TypeScript**, **Tailwind CSS**, **shadcn/ui**, and **Supabase** (PostgreSQL + Auth + Storage).
+**Stack:**
+- Next.js 14 (App Router)
+- TypeScript
+- Tailwind CSS
+- shadcn/ui
+- Supabase (PostgreSQL + Auth + RLS + Storage)
+- Hosted on Vercel
+
+**Primary users:** Desktop office users (desktop-first design)
 
 ---
 
 ## The Core Business Concept — Blind Matching Engine
 
-This is the most important concept in the entire platform. Read carefully.
+This is the most important concept in the platform. Read carefully before writing any code.
 
 ### How it works
 
-1. **GWFC admin** creates a **GW Product** — a generic, hidden product record that represents a water industry product category (e.g. "DN100 Resilient Seat Gate Valve FL-FL").
+1. **GWFC admin** creates a **GW Product** — a generic, hidden product record representing a water industry product (e.g. "DN100 Resilient Seat Gate Valve FL-FL"). This record lives in the `products` table with `gw_id IS NULL` and `vendor_id = Grange West Flow Control`. It is **never visible to vendors**.
 
-2. **Vendors** log in and map their own products to a GW Product. They upload their product details, specs, pricing and vendor code. They can only see their own mappings — they cannot see other vendors who have mapped to the same GW Product.
+2. **Vendors** log in and map their own products to a GW Product. Their product records also live in the `products` table, with `gw_id` pointing to the GW Product's `id`. They can only see their own rows — they cannot see other vendors mapped to the same GW Product.
 
-3. **Water authorities** create **WA Codes** — their own internal product codes from their asset management systems. Each WA Code is linked to a GW Product by the GWFC admin.
+3. **Water authorities** create **WA Codes** — their own internal product codes from their asset management systems. Each WA Code is linked to a GW Product by the GWFC admin via `wa_codes.product_id`.
 
-4. When a water authority searches for a WA Code, the platform shows them **all vendor products that match** via the GW Product link — without revealing which other vendors are also matched.
+4. When a water authority searches for a WA Code, the platform returns **all vendor products matched via the GW Product** — without revealing competing vendors to each other.
 
-### Privacy rules (enforced by Supabase Row Level Security)
-- `gw_products` is admin/superuser managed; vendors must not directly browse or manage `gw_products`
-- `vendor_products` currently has authenticated read for matched catalog visibility flows; write/manage remains vendor owner or admin/superuser
-- Water authorities can see matched vendor products, but vendor pricing must be hidden in WA/customer UX until negotiation is initiated
-- The `HIDE VENDOR` flag on vendor products controls whether a vendor's identity is visible in the clearance module
-
-### Key tables involved
-- `gw_products` — the hidden generic product (admin only)
-- `vendor_products` — vendor's product mapped to a gw_product (vendor sees own rows only)
-- `wa_codes` — water authority's internal product code (linked to gw_product)
-- `price_table` — vendor's price for a specific WA code (vendor sees own rows only)
+### Privacy rules — enforced by Supabase RLS
+- GW Products (`products` rows where `gw_id IS NULL AND vendor_id = Grange West`) — visible to superuser, admin, editor only. Never to vendors.
+- Vendor Products (`products` rows where `gw_id IS NOT NULL`) — vendors see only their own rows (filtered by vendor_id = their company)
+- `price_table` — vendors see only their own rows
+- `wa_stock_availability` — WAs see their own stock plus permitted others via `wa_stock_visibility`
+- Admins and superusers can see all rows across all tables
 
 ---
 
 ## User Roles
 
-Current app role model (effective actor role) uses five roles:
+Six roles stored in `profiles.role` (user_role enum):
 
-| Role | Description | What they can do |
+| Role | Description | Access |
 |---|---|---|
-| `superuser` | Platform super-admin | Global visibility + override controls, maintenance, and security settings access |
-| `admin` | Company/platform admin actor | Administrative operations scoped by company/access policies |
-| `editor` | Vendor-operational actor | Upload products, map to GW Products, set prices, manage vendor-side data by policy |
-| `wa_user` | Water authority staff | Search WA Codes, view matched products, manage WA stock visibility |
-| `user` | General end user | Basic browse and customer-level interactions |
+| `superuser` | Platform owner — single user (Tony) | Full access including billing, platform settings, can create/delete admins, cannot be demoted or deleted |
+| `admin` | GWFC platform staff | Full platform access except billing and superuser functions |
+| `editor` | GWFC staff | Can edit products and content, cannot create or manage users |
+| `vendor` | Product supplier company user | Own products and pricing only |
+| `wa_user` | Water authority staff | Search WA codes, view matched products, manage stock |
+| `customer` | End user / buyer | Browse products, initiate contact |
 
-Legacy DB roles may still exist in `profiles.role` and are mapped in app code:
-- `vendor -> editor`
-- `customer -> user`
+Each user belongs to a **company** via `profiles.company_id → companies.id`.
 
-Superuser can apply a global test override from Dashboard (role + company) that is stored in a cookie (`gwfc_override`) and affects data/nav/page access across the app.
+---
 
-Each user belongs to a **company** via `profiles.company_id → companies.id`. Companies have a `company_types` array field using the `company_type` enum: `vendor`, `customer`, `water_authority`.
+## Database — Key Tables
+
+### Core tables
+- `profiles` — links auth.users to companies and roles
+- `companies` — vendors, customers, water authorities
+- `company_branches` — branch offices linked to parent company
+
+### Product tables
+- `products` — **unified table** holding both GW Products and Vendor Products
+  - GW Product rows: `gw_id IS NULL`, `vendor_id = Grange West Flow Control company UUID`, `source = 'csv'`
+  - Vendor Product rows (linked): `gw_id = UUID of the matching GW product`, `vendor_id = vendor company UUID`
+  - Vendor Product rows (unmatched/pending): `gw_id IS NULL`, `vendor_id = vendor company UUID` — **CRITICAL: `gw_id IS NULL` alone does NOT mean GW product; must also check vendor_id**
+- `vendor_product_materials` — materials for a vendor product (many-to-many)
+- `vendor_distributors` — distributor relationships per vendor product
+- `product_applications` — applications (water, gas, sewer etc) per gw product
+- `product_files` — files attached to gw product
+- `product_images` — images attached to gw product
+- `product_approvals` — approval certifications per gw product
+- `product_standards` — standards per gw product
+
+**Legacy tables (still present, no longer primary):**
+- `gw_products` — superseded by `products` table; do not query for new features
+- `vendor_products` — superseded by `products` table; do not query for new features
+
+### Taxonomy tables
+- `product_types` — top level (Valve, Fitting, Pipe, Coupling, Clamp etc)
+- `product_categories` — second level (Gate Valve, Butterfly Valve, Ductile Iron etc)
+- `product_groups` — third level (Resilient Seat, Metal Seat, Bend, Tee etc)
+
+### Spec tables
+- `spec_values` — all valid values for every spec field
+- `spec_applicability` — rules linking spec values to type/category/group combinations
+
+### WA tables
+- `wa_codes` — water authority internal product codes
+- `wa_code_alternatives` — unlimited alternative codes per WA code
+- `wa_stock_availability` — stock levels for critical spares
+- `wa_stock_visibility` — controls which WAs can see each other's stock
+
+### Pricing
+- `price_table` — vendor price per WA code (one price per vendor per WA code)
 
 ---
 
 ## Product Taxonomy — Three Level Hierarchy
 
-Products are classified in three levels. This drives cascading dropdowns throughout the UI.
-
 ```
-product_types (e.g. Valve, Fitting, Pipe, Coupling, Clamp)
-  └── product_categories (e.g. Gate Valve, Butterfly Valve, Ductile Iron)
-        └── product_groups (e.g. Resilient Seat, Metal Seat, Bend, Tee)
+product_types     (e.g. Valve, Fitting, Pipe, Coupling, Clamp)
+  └── product_categories  (e.g. Gate Valve, Butterfly Valve, Ductile Iron)
+        └── product_groups  (e.g. Resilient Seat, Metal Seat, Bend, Tee)
 ```
 
-### Examples
-- Valve → Gate Valve → Resilient Seat
-- Valve → Butterfly Valve → Flanged
-- Fitting → Ductile Iron → Bend
-- Pipe → PE 100 → Blue Stripe
-- Clamp → Tapping Saddle → Gunmetal
+**9 product types:** Valve, Fitting, Pipe, Coupling, Clamp, Brassware, Service Connection, Pump, Streetware
+
+**25 product categories** and **86 product groups** — all seeded in the database.
 
 ---
 
-## Cascading Spec Dropdowns
+## Cascading Spec Dropdowns — Critical requirement
 
-When a vendor enters a product, the spec fields shown are determined by what type/category/group they have selected. This is powered by two tables:
+When a vendor enters or edits a product, ALL dropdowns must cascade from the database. Never hardcode any values in the frontend.
 
-- `spec_values` — all valid values for every spec field (angle, pressure, end_type, coating etc.)
-- `spec_applicability` — rules linking each spec value to valid type/category/group combinations
-
-### How to query valid specs for a selected product
+### Step 1 — Load product types
 ```sql
-SELECT sv.value
-FROM spec_values sv
-JOIN spec_applicability sa ON sa.spec_value_id = sv.id
-WHERE sv.field = 'end_type'
-  AND sa.type_id = :selected_type_id
-  AND sa.category_id = :selected_category_id
-  AND sa.group_id = :selected_group_id
-ORDER BY sv.sort_order;
+SELECT id, display FROM product_types ORDER BY display;
 ```
 
-### Spec fields available
-`angle`, `barrel`, `bolts_nuts`, `bypass`, `closure`, `coating`, `condition`, `disc`, `end_type`, `flange_type`, `flanges`, `gaskets`, `liner`, `location`, `material`, `offset`, `pressure`, `sale_type`, `seal`, `seat`, `standard`, `stem`, `top_mount`, `wedge`
+### Step 2 — When type selected, load categories
+```sql
+SELECT id, display FROM product_categories
+WHERE type_id = :selected_type_id
+ORDER BY display;
+```
 
-### Sizing fields (stored as integers, not spec lookups)
-- `dn_primary` / `dn_secondary` — DN pipe size in mm (e.g. 100, 150). Secondary used for compound fittings like Tees (DN150-100)
-- `od_mm` — OD pipe size in mm
+### Step 3 — When category selected, load groups
+```sql
+SELECT id, display FROM product_groups
+WHERE category_id = :selected_category_id
+ORDER BY display;
+```
+
+### Step 4 — When group selected, load applicable spec fields and values
+```sql
+SELECT DISTINCT sv.field, sv.value, sv.sort_order
+FROM spec_values sv
+JOIN spec_applicability sa ON sa.spec_value_id = sv.id
+WHERE sa.type_id = :selected_type_id
+  AND sa.category_id = :selected_category_id
+  AND sa.group_id = :selected_group_id
+ORDER BY sv.field, sv.sort_order;
+```
+
+### Cascade reset rules
+- When Type changes → reset Category, Group, and all spec fields
+- When Category changes → reset Group and all spec fields
+- When Group changes → reload spec fields
+- Only show spec fields that have values for the current selection
+- Hide spec fields with no applicable values
+
+### Spec fields (24 total)
+`angle`, `barrel`, `bolts_nuts`, `bypass`, `closure`, `coating`, `condition`, `disc`, `end_type`, `flange_type`, `flanges`, `gaskets`, `liner`, `location`, `material`, `offset_type`, `pressure`, `sale_type`, `seal`, `seat`, `standard`, `stem`, `top_mount`, `wedge`
+
+### Sizing fields (stored as integers — NOT spec lookups)
+- `dn_primary` / `dn_secondary` — DN pipe size as integer mm (e.g. 100, 150). Secondary used for compound fittings e.g. Tees (DN150-100 → dn_primary=150, dn_secondary=100)
+- `od_mm` — OD pipe size as integer mm
 - `offtake_dn` / `offtake_mm` — branch outlet size for Tees and saddles
 
 ---
 
-## Company Structure
+## Pricing — Two canonical flows
 
-Companies can have multiple branches via `company_branches`. Each branch links back to a parent company.
+| Field | Purpose |
+|---|---|
+| `products.sale_price_per_unit` | Vendor's general list price for their product (on vendor product rows) |
+| `price_table.price` | Vendor's specific negotiated price for a WA code |
 
-```
-companies (head office)
-  └── company_branches (branch offices)
-```
-
-WA Codes are linked to a specific branch and branch contact, not just the parent company.
+Both are required. They serve different purposes and must both be maintained.
 
 ---
 
-## WA Stock Sharing
+## Key UI Flows
 
-Water authorities can share stock availability for critical spares with selected other water authorities. This is controlled by:
+### Vendor Portal (build first)
 
-- `wa_stock_availability` — the actual stock record (qty or just available yes/no)
-- `wa_stock_visibility` — which WAs can see each other's stock
+**Dashboard**
+- Summary cards: total products, active, pending match, unpriced WA codes
+- Recent activity feed
+- Quick actions: Add Product, View Price Table, View Matched WA Codes
 
-A WA can choose to share exact quantity or just signal availability without revealing the number.
+**Product List**
+- Table of all vendor products — query `products` WHERE `vendor_id = current_vendor AND gw_id IS NOT NULL`
+- Columns: vendor code, GW product name, DN/OD, type/category/group, price, status
+- Filter by type, category, status
+- Actions: Edit, Archive, View Matches
 
----
+**Add / Edit Product Form**
+- Step 1: Select Type → Category → Group (cascading dropdowns — database driven)
+- Step 2: DN/OD sizing inputs
+- Step 3: Spec fields — show only fields applicable to selected type/category/group
+- Step 4: Pricing — sale price, MOQ, sale type, qty split
+- Step 5: Upload files and images to Supabase Storage
+- Pending match status until admin links to a GW Product
 
-## Implemented Pages & Routes
+**Price Table**
+- Table of price_table rows for this vendor
+- Columns: WA code, WA description, customer, price, vendor code
+- Add/edit individual rows
+- Bulk upload via CSV
 
-All authenticated pages live inside the `app/(app)/` route group and require a signed-in session.
+### Water Authority Portal
 
-### Public Routes
-| Route | File | Description |
-|---|---|---|
-| `/` | `app/page.tsx` | Landing page — login/signup links, or dashboard button if already authenticated |
-| `/login` | `app/login/page.tsx` | Email/password sign-in form |
-| `/signup` | `app/signup/page.tsx` | Account creation form |
-| `/protected` | `app/protected/page.tsx` | Redirect stub → `/dashboard` |
+**WA Code Search**
+- Search by WA code or description
+- Results show matched vendor products
+- Vendor identity hidden by default (HIDE_VENDOR flag)
+- Filter by type, category, DN, pressure
 
-### Authenticated Routes (`app/(app)/`)
-| Route | File | Description |
-|---|---|---|
-| `/dashboard` | `app/(app)/dashboard/page.tsx` | Operations overview: platform stats (companies, GW products, WA codes, price rows), quick actions, superuser test mode override panel |
-| `/companies` | `app/(app)/companies/page.tsx` | Company master data — expandable list of all visible companies with branches; toggles between business view and all-system-fields view |
-| `/products` | `app/(app)/products/page.tsx` | GW product catalog — server-rendered list with vendor count badge per product; expandable vendor list showing all mapped vendors, prices, and codes; filtered client-side by type/category/group (multi-select) |
-| `/vendor-products` | `app/(app)/vendor-products/page.tsx` | Vendor product catalog — server-rendered list of all vendor products linked to GW products; filterable by vendor name and clearance status; columns show vendor, vendor code, GW product name, taxonomy (type/category/group), sale price, and clearance flag |
-| `/wa-codes` | `app/(app)/wa-codes/page.tsx` | WA Code matching — table of WA codes linked to GW products with toggles to show linked vendor codes and WA codes sharing the same GW product; restricted to superuser or water authority actors |
-| `/pricing` | `app/(app)/pricing/page.tsx` | Price table — vendor codes, customer codes, and prices; scoped by actor role |
-| `/settings/security` | `app/(app)/settings/security/page.tsx` | Security settings — superuser-only page; explains WA access policies, vendor visibility, and restricted settings |
+**WA Code Management**
+- List of WA codes
+- Add alternative codes
+- Set critical flag
 
-### Auth & System Routes
-| Route | File | Description |
-|---|---|---|
-| `/auth/callback` | `app/auth/callback/route.ts` | Supabase email confirmation handler; exchanges code for session |
-| `/auth/override` | `app/auth/override/route.ts` | GET endpoint to set/clear `gwfc_override` cookie for superuser impersonation |
-| `/auth/actor` | `app/auth/actor/route.ts` | Legacy persona cookie endpoint (kept for compatibility) |
+**Stock Management**
+- Critical spares stock levels
+- Toggle qty vs availability only
+- Control WA visibility permissions
 
-### Layouts
-| File | Description |
-|---|---|
-| `app/layout.tsx` | Root layout — Geist fonts, global metadata |
-| `app/(app)/layout.tsx` | Authenticated shell — enforces session, renders header with navigation, user email, and sign-out |
+### Admin Portal
 
----
+**GW Product Management**
+- Create/edit GW products
+- Link to WA codes
+- View all vendor mappings (full visibility)
 
-## API Routes
+**Spec Value Management**
+- Add/edit values in any spec field
+- Add applicability rules
+- No code deployment needed
 
-All routes return JSON with appropriate status codes.
-
-### Taxonomy (`/api/taxonomy/`)
-| Endpoint | Parameters | Response |
-|---|---|---|
-| `GET /api/taxonomy/types` | — | All product types (`id`, `display`, `sort_order`) |
-| `GET /api/taxonomy/categories` | `?typeId=X` or `?typeIds=X,Y,Z` | Categories for single or multiple types |
-| `GET /api/taxonomy/groups` | `?categoryId=X` or `?categoryIds=X,Y,Z` | Groups for single or multiple categories |
-| `GET /api/taxonomy/spec-fields` | `?typeId=X&categoryId=Y&groupId=Z` | Applicable spec field values for an exact type/category/group combination |
-
-### Data (`/api/`)
-| Endpoint | Parameters | Response |
-|---|---|---|
-| `GET /api/companies` | — | All companies (`id`, `company_name`) |
-
----
-
-## Components
-
-### App Components (`components/app/`)
-| File | Description |
-|---|---|
-| `app-nav.tsx` | Client-side navigation — 7 links with role-based visibility: Dashboard, Companies, Products, Vendor Products (all authenticated users), WA Codes (superuser/wa_user only), Pricing, Security (superuser only); guards `canAccessWaProducts` and `canAccessSecuritySettings` |
-
-### UI Components (`components/ui/`)
-| File | Description |
-|---|---|
-| `button.tsx` | Base button using `@base-ui/react` + CVA; variants: default, outline, secondary, ghost, destructive, link; sizes: xs, sm, default, lg, icon variants |
-| `product-taxonomy-buttons.tsx` | Filterable button-row selectors for Type → Category → Group; progressive disclosure (categories hidden until type selected, groups hidden until category selected); includes clear-all per level |
-| `product-taxonomy-selects.tsx` | Three cascading select dropdowns for the same taxonomy; supports inline layout mode; integrates with `useProductTaxonomy` hook |
-
-### Utility Components (`components/`)
-| File | Description |
-|---|---|
-| `superuser-test-mode.tsx` | Collapsible amber panel (shown to users where `actor.canImpersonate`); lets superusers select a company + role to impersonate; sets `gwfc_override` cookie; shows current override summary when collapsed |
-
----
-
-## Hooks
-
-| File | Description |
-|---|---|
-| `hooks/use-product-taxonomy.ts` | **Single-select** cascading state — fetches types/categories/groups from API; cascading resets on parent change; returns selections, options, loading states, and setters. Used on product entry forms. |
-| `hooks/use-product-taxonomy-filter.ts` | **Multi-select** filter state — fetches available options, tracks multiple selections per level; smart filtering (removing a type deselects invalid children); returns toggle/clear helpers and an `isFiltered` flag. Used on `/products` page. |
-
----
-
-## Library Utilities
-
-### Auth (`lib/auth/`)
-| File | Description |
-|---|---|
-| `actor-shared.ts` | Type definitions (`ActorRole`, `SuperuserOverrideRole`, `CompanyType`, `ActorContext`) and pure helper guards: `isWaterAuthorityActor()`, `canAccessSecuritySettings()`, `canAccessWaProducts()` |
-| `actor.ts` | `getActorContext()` — async server function; reads Supabase auth user, fetches profile + company from DB, checks `gwfc_override` cookie, normalises legacy roles (`vendor→editor`, `customer→user`), returns merged `ActorContext` |
-
-### Data (`lib/data/`)
-| File | Description |
-|---|---|
-| `taxonomy.ts` | Taxonomy queries: `getProductTypes()`, `getProductCategories(typeId)`, `getProductCategoriesByTypes(typeIds[])`, `getProductGroups(categoryId)`, `getProductGroupsByCategories(categoryIds[])`, `getApplicableSpecFields(typeId, categoryId, groupId)` |
-| `catalog.ts` | Primary data access module. Key types: `VendorProductRow` (vendor product with taxonomy names and pricing), `VendorMapping` (vendor details per product), `GwProductWithVendors` (GW product with vendor count and mappings). Key functions: `listCompanies`, `listActiveGwProducts`, `listWaCodes`, `listWaCodesWithPricing`, `listPriceRows`, `listCompaniesWithBranches`, `listCatalogProductsForActor`, `listVendorProducts(limit, actor)`, `listGwProductsWithVendors(actor, limit)`. Complex joins across 15+ tables with RLS-aware queries and actor-scoped data access. |
-
-### Supabase (`lib/supabase/`)
-| File | Description |
-|---|---|
-| `client.ts` | Browser-side Supabase client (`@supabase/ssr`) |
-| `server.ts` | Server-side client with cookie-based session management |
-| `admin.ts` | Service-role admin client for privileged operations (no auth persistence) |
-| `middleware.ts` | `updateSession(request)` — refreshes auth token in middleware |
-| `database.types.ts` | Generated TypeScript types for all DB tables and enums |
-
-### Utils (`lib/`)
-| File | Description |
-|---|---|
-| `env.ts` | Public env: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
-| `env.server.ts` | Server-only env: `SUPABASE_SERVICE_ROLE_KEY` |
-| `utils.ts` | `cn()` — clsx + tailwind-merge for safe class merging |
-
----
-
-## Auth Flows
-
-### Session Management
-- `middleware.ts` calls `updateSession()` on every request (except static assets) to keep tokens fresh
-- `app/auth/actions.ts` — server actions: `signInWithPassword`, `signUpWithPassword`, `signOut`
-- `app/auth/callback/route.ts` — handles Supabase email confirmation code exchange
-
-### Superuser Override
-- `app/auth/override/route.ts` — GET endpoint; params: `companyId`, `role`, `clear=1`, `next`
-- Sets `gwfc_override` cookie (httpOnly, 24-hour expiry)
-- `getActorContext()` reads this cookie and merges the override into the effective actor context
-- The `SuperuserTestMode` component renders a UI for setting/clearing the override from the dashboard
-
-### Actor Context Resolution (every protected page)
-1. Get auth user from Supabase
-2. Fetch `profiles` row (role, company_id)
-3. Read `gwfc_override` cookie (if present, merge override role + company)
-4. Load `companies` row for effective company
-5. Return `ActorContext` with base role, effective role, company types, and impersonation flags
-
----
-
-## Database Schema
-
-### Core Tables
-| Table | Description |
-|---|---|
-| `companies` | Vendors, customers, and water authorities. Has `company_types` array using `company_type` enum |
-| `company_branches` | Branch offices linked to parent company |
-| `profiles` | Auth user → company mapping; stores `role` and `company_id` |
-| `gw_products` | Hidden generic products — the matching layer (admin-managed) |
-| `vendor_products` | Vendor's products mapped to a `gw_product`; includes pricing, specs, images, vendor code, and clearance fields (clearance flag, location, contact, moq, sale_type) |
-| `locations` | Lookup table for clearance stock locations (Australian cities/regions); RLS restricted to superuser/admin management |
-| `price_table` | Vendor pricing per WA code; UNIQUE(vendor_id, wa_code_id) |
-| `wa_codes` | Water authority internal codes linked to `gw_products`; UNIQUE(water_authority_id, wa_code) |
-| `wa_code_alternatives` | Alternate codes for a WA code |
-
-### Taxonomy Tables
-| Table | Description |
-|---|---|
-| `product_types` | Top-level product classification (Valve, Fitting, Pipe, etc.) with `sort_order` |
-| `product_categories` | Mid-level classification (Gate Valve, Butterfly Valve, etc.) with `sort_order` |
-| `product_groups` | Leaf-level classification (Resilient Seat, Metal Seat, etc.) with `sort_order` |
-| `spec_values` | All valid values for every spec field; has `field` (spec_field enum) and `sort_order` |
-| `spec_applicability` | Rules linking spec values to valid type/category/group combos |
-
-### Stock & Images
-| Table | Description |
-|---|---|
-| `wa_stock_availability` | Inventory per WA code; can store exact qty or availability flag only |
-| `wa_stock_visibility` | Controls which WAs can see each other's stock |
-| `product_images` | Supabase Storage references for product images; UNIQUE constraint on (product_id, storage_path) |
-| `product_applications` | Use-case tags per product (water, wastewater, sewer, irrigation, gas, fire, oil, chemical) |
-
-### Enums
-| Enum | Values |
-|---|---|
-| `company_type` | `vendor`, `customer`, `water_authority` |
-| `user_role` | `admin`, `vendor`, `customer`, `wa_user`, `superuser` |
-| `company_level` | `head_office`, `branch` |
-| `application_type` | `water`, `wastewater`, `sewer`, `irrigation`, `gas`, `fire`, `oil`, `chemical` |
-| `spec_field` | `angle`, `barrel`, `bolts_nuts`, `bypass`, `closure`, `coating`, `condition`, `disc`, `end_type`, `flange_type`, `flanges`, `gaskets`, `liner`, `location`, `material`, `offset`, `pressure`, `sale_type`, `seal`, `seat`, `standard`, `stem`, `top_mount`, `wedge` |
-
-### Migrations (28 total in `supabase/migrations/`)
-001 — Initial schema (all tables, enums, auth triggers)
-002 — Auth profile auto-create trigger
-003–007 — Bubble/legacy data import staging and transform (companies, branches)
-008–009 — GW product import and transform
-010–011 — Superuser role and RLS policy setup
-012–018 — WA codes (staging, seed, production import, visibility, pricing seed)
-019–021 — Link GW→vendor products, vendor descriptions, price table descriptions
-022 — Product images storage table
-023 — Unique constraint on product images
-024–029 — `sort_order` columns + seeds for taxonomy tables (types, categories, groups)
+**Company Management**
+- Approve vendor registrations
+- Manage branches
+- Assign users to companies
 
 ---
 
 ## File Structure
 
 ```
-app/
-  (app)/
-    companies/page.tsx        — Company master data explorer
-    dashboard/page.tsx        — Operations dashboard + superuser override
-    pricing/page.tsx          — Price table viewer
-    products/
-      page.tsx                — GW product catalog with vendor count badges + expandable vendor lists
-      products-client.tsx     — Client component for filtering and rendering vendor-mapped cards
-    vendor-products/
-      page.tsx                — Vendor product catalog (server component)
-      vendor-products-client.tsx — Client component with filtering by vendor + clearance
-    wa-codes/
-      page.tsx                — WA code listing (server component)
-      wa-codes-table.tsx      — Client table with toggles for vendor codes and shared GW products
-    settings/security/page.tsx — Superuser-only security policy page
-    layout.tsx                — Authenticated shell layout
-  api/
-    companies/route.ts        — GET /api/companies
-    taxonomy/
-      categories/route.ts     — GET /api/taxonomy/categories
-      groups/route.ts         — GET /api/taxonomy/groups
-      spec-fields/route.ts    — GET /api/taxonomy/spec-fields
-      types/route.ts          — GET /api/taxonomy/types
-  auth/
-    actions.ts                — signIn / signUp / signOut server actions
-    actor/route.ts            — Legacy persona cookie (compatibility)
-    callback/route.ts         — Supabase email confirmation callback
-    override/route.ts         — Superuser gwfc_override cookie setter
-  login/page.tsx
-  signup/page.tsx
-  protected/page.tsx          — Redirect stub → /dashboard
-  layout.tsx                  — Root layout (fonts, metadata)
-  page.tsx                    — Public landing page
-components/
+src/
   app/
-    app-nav.tsx               — Role-aware navigation
-  ui/
-    button.tsx                — Base button (variants + sizes)
-    product-taxonomy-buttons.tsx — Button-row taxonomy selectors
-    product-taxonomy-selects.tsx — Dropdown taxonomy selectors
-  superuser-test-mode.tsx     — Override panel for impersonation
-hooks/
-  use-product-taxonomy.ts     — Single-select cascading taxonomy state
-  use-product-taxonomy-filter.ts — Multi-select taxonomy filter state
-lib/
-  auth/
-    actor-shared.ts           — ActorContext types + pure guards
-    actor.ts                  — getActorContext() server function
-  data/
-    catalog.ts                — Primary data access
-    taxonomy.ts               — Taxonomy query helpers
-  supabase/
-    admin.ts                  — Service-role client
-    client.ts                 — Browser client
-    database.types.ts         — Generated DB types
-    middleware.ts             — updateSession()
-    server.ts                 — Server/cookie client
-  env.ts                      — Public env vars
-  env.server.ts               — Server-only env vars
-  utils.ts                    — cn() class merge helper
-middleware.ts                 — Session refresh on all requests
-scripts/                      — 30+ data import, audit, fix, and debug scripts
+    layout.tsx                    — root layout (imports globals.css)
+    page.tsx                      — root redirect or landing
+    login/page.tsx                — login page
+    signup/page.tsx               — signup page
+    products/
+      page.tsx                    — PUBLIC product catalogue (server component, no auth)
+      products-client.tsx         — catalogue client: cards, filters, modal (991 GW products)
+    vendor/
+      layout.tsx                  — vendor portal layout + auth gate
+      dashboard/page.tsx          — vendor dashboard (summary cards, quick actions)
+      products/
+        page.tsx                  — vendor product list (queries legacy vendor_products — TODO migrate)
+        products-client.tsx       — vendor product cards + detail modal
+      pricing/page.tsx            — vendor price table
+    wa/
+      layout.tsx                  — WA portal layout + auth gate (wa_user, superuser, admin, editor)
+      page.tsx                    — redirects to /wa/wa-codes
+      wa-codes/
+        page.tsx                  — WA codes server component (fetches codes + linked product details)
+        wa-codes-client.tsx       — WA codes table: search, filters, row click → product modal
+  styles/
+    globals.css                   — Tailwind base + utilities
+  lib/
+    supabase/
+      server.ts                   — createClient() for server components (uses cookies())
+      client.ts                   — createBrowserClient() for client components
+  types/
+    database.ts                   — full TypeScript types for all Supabase tables
+scripts/
+  generate_products_migration.py  — Python: CSV → SQL migration (Part 1 GW + Part 2 vendors)
+  generate_missing_products.py    — Python: unmatched + stub-linked vendor products
 supabase/
-  migrations/                 — 28 SQL migration files (001–029)
+  migrations/
+    001_initial_schema.sql                                    — base schema
+    20260429120000_link_wa_codes_to_products.sql              — add product_id to wa_codes + link 125 codes
+    20260429130000_import_products_from_csv.sql               — full CSV import: 991 GW + 218 vendor products
+    20260429140000_add_missing_gw_products_and_link_wa.sql    — 4 GW stubs + link 5 remaining WA codes
+    20260429150000_import_missing_vendor_products.sql         — 67 vendor products missed in main import
+    20260430100000_add_rls_policies.sql                       — RLS on products + wa_codes; anon/auth GRANTs
 ```
 
 ---
 
-## Current Status — Catalog Display Views Complete ✅ (Session 2026-04-16 Part 4)
-
-**Build & Compilation**
-- ✅ TypeScript types regenerated from Supabase database
-- ✅ App compiles with `npm run build` — no TypeScript or ESLint errors
-- ✅ All routes and API endpoints accessible: 23 total routes (19 dynamic + 1 middleware)
-
-**Database Schema:** Fully applied to Supabase with CSV data loaded
-- ✅ Migrations 001-002 + clearance module (20260416120000) successfully applied
-- ✅ All core tables created: companies, profiles, gw_products, vendor_products, wa_codes, price_table, locations
-- ✅ Taxonomy tables seeded: product_types (9 types), product_categories, product_groups
-- ✅ Spec tables seeded: spec_values, spec_applicability rules
-- ✅ Locations table created with Australian cities
-- ✅ RLS policies in place for multi-tenant isolation
-- ✅ CSV data loaded: 12 companies, 23 branches, 1,205 products, 125 WA codes populated
-- ✅ Catch-all GW product ("UNMATCHED_PRODUCTS") created for unmapped vendor products
-
-**Catalog Display Views Completed This Session** 🎉
-1. ✅ **Vendor Products Page** (`/vendor-products`) — Server-rendered list of vendor products linked to GW products. Filterable by vendor name (dropdown) and clearance status (checkbox). Table columns: Vendor | Vendor Code | GW Product | Type/Category/Group | Price | Clearance. Row count display. All clearance filtering here only (not on other pages).
-
-2. ✅ **GW Products Enhanced** (`/products`) — Fixed dead code that referenced non-existent vendor fields. Added vendor count badge per product ("2 vendors" in emerald, "0 vendors" in muted). Expandable vendor list showing vendor name (or "Vendor hidden"), vendor code, and sale price when clicked.
-
-3. ✅ **WA Codes Enhanced** (`/wa-codes`) — Added two checkbox toggles in table header:
-   - "Show vendor codes that are linked" — displays vendor codes below each WA code
-   - "Show WA codes that share a GW product" — expands detail rows to show all related authorities sharing the same GW product
-
-4. ✅ **Navigation Updated** (`components/app/app-nav.tsx`) — Added `/vendor-products` link with Layers icon, positioned after Products and before WA Codes. All links are role-gated: WA Codes and Security links only visible to superusers/wa_users and superusers respectively.
-
-**Data Layer Enhancements** (`lib/data/catalog.ts`)
-- ✅ Added `VendorProductRow` type: vendor product with all joining data (vendor name/code, GW product name, taxonomy names, price, clearance flag, hideVendor flag)
-- ✅ Added `VendorMapping` type: vendor identity + code + price for inclusion in product cards
-- ✅ Added `GwProductWithVendors` type: extends `CatalogProductCard` with `vendors[]` array and `vendorCount`
-- ✅ Added `listVendorProducts(limit, actor)` function: queries vendor_products with joins to companies and gw_products; actor-scoped (editors see own vendor only, superusers see all); excludes catch-all "UNMATCHED_PRODUCTS" from results
-- ✅ Added `listGwProductsWithVendors(actor, limit)` function: fetches GW products, batch-fetches vendor mappings, groups vendors by product, returns enriched products with vendor arrays
-
-**Superuser Setup & Data Management**
-- ✅ Created `scripts/make-superuser.mjs` — Node script to upgrade user (tmcstay@gmail.com) to superuser role via Supabase admin client
-- ✅ Created data load script (`scripts/load-data.ts`) — CSV parser to load companies, branches, products, and WA codes into Supabase from local CSVs
-
-**Architectural Decisions Confirmed**
-- ✅ **product_vendor_map table:** Removed entirely — GW Products are vendor-neutral matching hubs. Vendor assignments tracked via `vendor_products.gw_product_id + vendor_id` links directly.
-- ✅ **Clearance filtering location:** Only visible on `/vendor-products` page, not on other catalog views. Aligns with original requirement.
-- ✅ **Role-based nav visibility:** WA Codes and Security settings only appear to superusers/wa_users. Vendor Products visible to all authenticated users.
-
-**Data Status:** CSV data successfully loaded
-- ✅ 12 companies (vendors, customers, water authorities) populated
-- ✅ 23 company branches created
-- ✅ 1,205 vendor products linked to GW products or catch-all
-- ✅ 125 WA codes linked to GW products
-
----
-
-## Implemented in This Session ✅
-
-1. ✅ **Catalog Display Views** — All 4 catalog views now built and working:
-   - Vendor Products List (`/vendor-products`)
-   - GW Products with Vendor Mappings (`/products` enhanced)
-   - WA Codes with Vendor Match Display (`/wa-codes` enhanced with toggles)
-   - WA Code Match Results (visible when "Show WA codes that share a GW product" toggle enabled)
-
-2. ✅ **Data Layer Functions** — Type-safe queries with actor scoping:
-   - `listVendorProducts()` — fetches vendor products with all display data
-   - `listGwProductsWithVendors()` — fetches GW products with grouped vendor mappings
-
-3. ✅ **CSV Data Import** — 1,205 products and 125 WA codes loaded into Supabase
-
-4. ✅ **Navigation** — Added `/vendor-products` link with proper role gating
-
-## Planned / Not Yet Built
-
-The following features are described in the original brief but do not yet have corresponding pages or components:
-
-**Vendor Features** (in priority order for next phase)
-- **Vendor Portal** (`/vendor`) — product list, add/edit product form (multi-step with spec fields), clearance product management, price table CRUD and CSV bulk upload
-- **Clearance Products Page** (`/vendor/clearance`) — vendor view of their clearance stock inventory
-- **Clearance Product Form** — add/edit clearance products with location and contact as required fields
-- **Price Management UI** — vendor-facing price table editor with CSV bulk upload
-
-**Admin Features**
-- **Admin GW Product Management** — create/edit GW products, link WA codes, view all vendor mappings
-- **Admin Spec Value Management** — UI for managing spec_values and spec_applicability
-- **Admin Company Management** — approve registrations, manage branches, assign users
-- **WA Code Management** — manage WA codes list, link GW products, add alternative codes, set critical flag
-- **WA Stock Management** — stock level entry, share qty vs availability toggle, visibility controls
-
----
-
-## Documentation Canonical Source
-
-- `CLAUDE.md` is the canonical project brief and should be kept in sync with implemented schema and policies.
-- Supporting docs (e.g. `docs/SCHEMA_DECISIONS.md`) should align to this file.
-
----
-
-## Supabase Setup
-
-All database access goes through the Supabase client. Use server-side client for server components and API routes, browser client for client components.
+## Supabase Client Setup
 
 ```typescript
-// Server component / API route
-import { createServerClient } from '@/lib/supabase/server'
+// Server components and API routes
+import { createServerClient } from '@supabase/ssr'
 
-// Client component
-import { createBrowserClient } from '@/lib/supabase/client'
+// Client components
+import { createBrowserClient } from '@supabase/ssr'
 ```
-
-Row Level Security is enabled on these tables — always use the authenticated client:
-- `gw_products` — admin/superuser managed
-- `vendor_products` — authenticated read for catalog visibility, restricted write/manage by policy
-- `price_table` — restricted by policy (owner/admin/superuser)
-- `wa_stock_availability` — WA sees own + permitted others
 
 ---
 
@@ -521,33 +315,68 @@ SUPABASE_SERVICE_ROLE_KEY=
 
 ---
 
-## Tech Stack
+## Important Rules — Never Violate These
 
-| Layer | Tech |
-|---|---|
-| Framework | Next.js 14 (App Router) |
-| Language | TypeScript 5 |
-| Styling | Tailwind CSS 3, tw-animate-css |
-| UI primitives | `@base-ui/react`, CVA, shadcn/ui (base-nova style) |
-| Icons | Lucide React |
-| Database / Auth / Storage | Supabase (PostgreSQL + Row Level Security + SSR auth) |
-| Supabase client | `@supabase/ssr` ^0.10 |
+1. **Never expose GW Products to vendors** — filter by `gw_id IS NULL AND vendor_id = Grange West UUID`; admin/editor/superuser only
+2. **Never show competing vendor data to vendors** — RLS enforces this; vendors query `products` WHERE `vendor_id = their own company`
+3. **Never hardcode taxonomy or spec values** — always query the database
+4. **Always use cascading dropdowns** for Type → Category → Group → Specs
+5. **HIDE_VENDOR defaults to true** — vendor identity hidden until negotiation
+6. **One price per vendor per WA code** — enforced by UNIQUE constraint
+7. **DN and OD are integers** — stored as numbers, formatted as "DN100" in UI
+8. **offset is stored as offset_type** — renamed to avoid PostgreSQL reserved word conflict
+9. **`gw_id IS NULL` alone does NOT mean GW product** — unmatched vendor products also have `gw_id IS NULL`; always also check `vendor_id`
+10. **Query `products` table, not `gw_products` or `vendor_products`** — legacy tables still exist but are superseded; all new code queries `products`
+11. **Never modify existing migration files** — always create new migrations with new timestamps
+12. **Do not create tables or columns** not defined in the schema migrations
 
 ---
 
-## Important Business Rules
+## Session Status — 2026-04-30 (Session 3)
 
-1. **Vendors must not directly browse/manage gw_products** — the GW product remains the hidden matching layer behind mediated catalog flows
-2. **Vendors cannot see each other** — RLS enforces this at the database level
-3. **GW Products are vendor-neutral** — multiple vendors can map to the same GW Product without revealing each other's existence
-4. **HIDE_VENDOR defaults to true** — vendor identity is hidden in clearance module until negotiation starts
-5. **WA codes are unique per water authority** — enforced by UNIQUE(water_authority_id, wa_code)
-6. **One price per vendor per WA code** — enforced by UNIQUE(vendor_id, wa_code_id) on price_table
-7. **Price visibility in WA/customer UX is negotiation-gated** — store price data but hide it until negotiation flow allows display
-8. **Both `vendor_products.sale_price_per_unit` and `price_table` are valid pricing sources** depending on workflow context
-9. **Spec values are admin-managed** — never hardcode spec options in the frontend, always query spec_values table
-10. **Cascading dropdowns must use spec_applicability** — never hardcode which specs apply to which products
-11. **DN and OD are integers** — stored as numbers (80, 100, 150) not strings ("DN100"), formatted in the UI
-12. **WA product page access is company-type scoped** — non-superuser actors must belong to a company with `water_authority` in `companies.company_types`
-13. **Superuser override is global and cookie-backed** — effective actor context is resolved from auth profile + optional `gwfc_override`
-14. **Security settings are superuser-only** — the settings security page is not available to non-superuser actors
+### ✅ Completed — RLS Policies + Public Catalogue + WA Portal
+
+#### Session 2 (2026-04-29) — Database foundation
+| Segment | Count |
+|---|---|
+| GW Products (`gw_id IS NULL`, Grange West vendor) | 991 |
+| Vendor Products (linked, `gw_id IS NOT NULL`) | 155 |
+| Vendor Products (unmatched/pending, `gw_id IS NULL`, non-GW vendor) | 62 |
+| **Total products** | **1208** |
+| WA codes linked to GW products | 125 / 125 (100%) |
+
+#### Session 3 (2026-04-30) — UI pages + RLS
+
+**Migration applied:**
+- `20260430100000_add_rls_policies.sql` — enables RLS on `products` and `wa_codes`; grants SELECT to `anon` and `authenticated`; 4 policies on products (anon sees GW rows, non-vendor sees GW rows, vendors see only own rows, admin/superuser see all); 2 policies on wa_codes (wa_user sees own company codes, admin sees all); ends with `NOTIFY pgrst, 'reload schema'`
+
+**New pages:**
+- `/products` — public GW product catalogue (no auth); 991 products as cards with sidebar cascading filters (Type → Category → Group built client-side from product data), search, pagination (24/page), click-to-open detail modal covering all spec/sizing sections
+- `/wa/wa-codes` — WA user codes management table; search + linked/unlinked/critical filters; row click opens modal with full linked product details; superuser sees all codes, wa_user sees own company only
+
+**New layouts/routing:**
+- `src/app/wa/layout.tsx` — WA portal auth gate (allows: wa_user, superuser, admin, editor); light sidebar with nav
+- `src/app/wa/page.tsx` — redirects to `/wa/wa-codes`
+
+**Types updated:**
+- `src/types/database.ts` — added complete `products` table Row/Insert/Update types (~45 columns); added `product_id: string | null` to `wa_codes`
+
+**Bugs fixed:**
+- Tailwind `tailwind.config.ts` content paths were `./app/**` (missing `src/`); fixed to `./src/**/*.{js,ts,jsx,tsx,mdx}` — this was causing zero Tailwind classes on all new pages
+- Vendor dashboard crash for superuser: `company_id` was `null`, `.eq('id', null)` sent string `"null"` to PostgreSQL UUID column; fixed with null guard before company query
+- Removed all `console.log` debug statements from vendor dashboard
+
+### ⏳ Next Steps
+
+**Step 1 (BLOCKING TypeScript build error):** `src/app/vendor/dashboard/page.tsx:14` — `Property 'company_id' does not exist on type 'never'` — Supabase type inference returns `never` for the profiles select. Fix by adding explicit type annotation or updating the Database type to satisfy the TS inference.
+
+**Step 2: Migrate vendor portal from legacy tables to `products` table**
+- `src/app/vendor/products/page.tsx` — still queries `vendor_products` legacy table; update to `products WHERE vendor_id = current_vendor AND gw_id IS NOT NULL`
+- `src/app/vendor/dashboard/page.tsx` — still queries `vendor_products`; update similarly
+
+**Step 3: Admin portal — match unmatched vendor products to GW originals**
+- 62 vendor products have `gw_id IS NULL` and `vendor_id != Grange West`
+- Admin UI: list unmatched rows, search GW products, set `gw_id`
+
+**Step 4: Verify RLS policies working for all roles**
+- Test vendor can only see own rows; GW rows hidden from vendors; WA user sees own codes
